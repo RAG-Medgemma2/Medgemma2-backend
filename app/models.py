@@ -119,6 +119,12 @@ class SymptomCase(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
     patient: Mapped[User | None] = relationship("User", foreign_keys=[patient_id])
+    messages: Mapped[list["CaseMessage"]] = relationship(
+        "CaseMessage",
+        back_populates="case",
+        cascade="all, delete-orphan",
+        order_by="CaseMessage.created_at.asc()",
+    )
     ai_predictions: Mapped[list["AIPrediction"]] = relationship(
         "AIPrediction",
         back_populates="case",
@@ -139,6 +145,25 @@ class SymptomCase(Base):
     )
 
 
+class CaseMessage(Base):
+    __tablename__ = "case_messages"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    case_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("symptom_cases.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sender_role: Mapped[str] = mapped_column(String(16), nullable=False)  # 'patient' | 'assistant'
+    input_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="text")
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    is_followup_question: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    followup_questions: Mapped[list | None] = mapped_column(JSONType, nullable=True)
+    quick_replies: Mapped[list | None] = mapped_column(JSONType, nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    case: Mapped[SymptomCase] = relationship("SymptomCase", back_populates="messages")
+
+
 class AIPrediction(Base):
     __tablename__ = "ai_predictions"
 
@@ -154,6 +179,7 @@ class AIPrediction(Base):
     predicted_icd10: Mapped[str | None] = mapped_column(
         String(16), ForeignKey("disease_catalog.icd10_code", ondelete="SET NULL"), nullable=True
     )
+    confidence_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     differential_diagnoses: Mapped[list | None] = mapped_column(JSONType, nullable=True)
     raw_answer_markdown: Mapped[str] = mapped_column(Text, nullable=False)
     red_flags_detected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

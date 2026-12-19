@@ -19,11 +19,17 @@ from app.config import get_settings
 from app.database import SessionLocal, get_db, init_db
 from app.evaluation import build_evaluation_summary
 from app.ingestion import chunk_text, extract_text, validate_filename
-from app.llm import LLMProvider, get_llm_client, parse_structured_assessment
+from app.llm import (
+    LLMProvider,
+    build_interview_transcript,
+    get_llm_client,
+    parse_structured_assessment,
+)
 from app.models import (
     AIPrediction,
     AIPredictionCitation,
     CaseGroundTruth,
+    CaseMessage,
     ClinicianDiagnosis,
     DiseaseCatalog,
     Document,
@@ -38,6 +44,8 @@ from app.schemas import (
     AIReviewUpdate,
     AuthResponse,
     CaseCreateRequest,
+    CaseMessageCreate,
+    CaseMessageResponse,
     ChatRequest,
     ChatResponse,
     Citation,
@@ -79,6 +87,40 @@ async def lifespan(_app: FastAPI):
     yield
 
 
+def _case_load_options():
+    return (
+        selectinload(SymptomCase.patient),
+        selectinload(SymptomCase.messages),
+        selectinload(SymptomCase.ai_predictions).selectinload(AIPrediction.rag_config),
+        selectinload(SymptomCase.ai_predictions).selectinload(AIPrediction.citations),
+        selectinload(SymptomCase.clinician_diagnoses).selectinload(ClinicianDiagnosis.clinician),
+        selectinload(SymptomCase.ground_truth).selectinload(CaseGroundTruth.adjudicator),
+    )
+
+
+def _load_case_with_relations(db: Session, case_id: str) -> SymptomCase | None:
+    return db.scalar(
+        select(SymptomCase)
+        .where(SymptomCase.id == case_id)
+        .options(*_case_load_options())
+    )
+
+
+def _serialize_message(msg: CaseMessage) -> CaseMessageResponse:
+    return CaseMessageResponse(
+        id=msg.id,
+        case_id=msg.case_id,
+        sender_role=msg.sender_role,
+        input_mode=msg.input_mode,
+        content=msg.content,
+        is_followup_question=msg.is_followup_question,
+        followup_questions=list(msg.followup_questions or []),
+        quick_replies=list(msg.quick_replies or []),
+        confidence=msg.confidence,
+        created_at=msg.created_at,
+    )
+
+
 def _serialize_prediction(pred: AIPrediction) -> AIPredictionResponse:
     diffs = []
     for item in pred.differential_diagnoses or []:
@@ -109,6 +151,7 @@ def _serialize_prediction(pred: AIPrediction) -> AIPredictionResponse:
         model_name=pred.model_name,
         predicted_disease=pred.predicted_disease,
         predicted_icd10=pred.predicted_icd10,
+        confidence_score=pred.confidence_score,
         differential_diagnoses=diffs,
         raw_answer_markdown=pred.raw_answer_markdown,
         red_flags_detected=pred.red_flags_detected,
@@ -166,7 +209,12 @@ def _serialize_ground_truth(gt: CaseGroundTruth | None) -> GroundTruthResponse |
 
 
 def _serialize_case_for_user(case: SymptomCase, viewer: User) -> SymptomCaseResponse:
-    """Serialize a case with Blinded Review enforcement for doctors/public health officers."""
+    """Serialize a case with Blinded Review enforcement for doctors/public health officers.
+
+    In blinded mode, clinicians still see all patient symptom replies and follow-up intake
+    questions so they have the same clinical history as the AI, while the AI's final
+    diagnosis message and AIPrediction remain strictly hidden until they submit their diagnosis.
+    """
     is_clinician = viewer.role in ("doctor", "public_health")
     viewer_has_diagnosed = any(d.clinician_id == viewer.id for d in case.clinician_diagnoses)
     blinded = is_clinician and not viewer_has_diagnosed and case.ground_truth is None
@@ -174,7 +222,12 @@ def _serialize_case_for_user(case: SymptomCase, viewer: User) -> SymptomCaseResp
     serialized_preds = [] if blinded else [_serialize_prediction(p) for p in case.ai_predictions]
     latest_pred = serialized_preds[0] if serialized_preds else None
 
-    # In blinded mode, also hide other clinicians' diagnoses until viewer submits their own
+    visible_messages = [
+        _serialize_message(m)
+        for m in case.messages
+        if not blinded or m.sender_role == "patient" or m.is_followup_question
+    ]
+
     visible_diags = (
         []
         if blinded
@@ -189,7 +242,9 @@ def _serialize_case_for_user(case: SymptomCase, viewer: User) -> SymptomCaseResp
         symptom_text=case.symptom_text,
         patient_context=case.patient_context,
         status=case.status,
+        needs_followup=(case.status == "gathering_info"),
         blinded=blinded,
+        messages=visible_messages,
         latest_ai_prediction=latest_pred,
         ai_predictions=serialized_preds,
         clinician_diagnoses=visible_diags,
@@ -198,18 +253,39 @@ def _serialize_case_for_user(case: SymptomCase, viewer: User) -> SymptomCaseResp
     )
 
 
-def _run_ai_assessment_for_case(
+def _process_interview_turn(
     db: Session,
     llm: LLMProvider,
     case: SymptomCase,
+    force_finalize: bool = False,
     top_k_override: int | None = None,
-) -> AIPrediction:
+    record_assistant_message: bool = True,
+) -> tuple[AIPrediction | None, CaseMessage | None]:
+    """Run one adaptive symptom-interview turn: ask follow-up questions if uncertain, or finalize AI prediction."""
     settings = get_settings()
     active_rag = db.scalar(select(RagConfig).where(RagConfig.is_active.is_(True)))
     effective_top_k = top_k_override or (active_rag.top_k if active_rag else 4)
     effective_temp = active_rag.temperature if active_rag else 0.2
     effective_threshold = active_rag.score_threshold if active_rag else 0.0
     effective_prompt = active_rag.system_prompt if active_rag else None
+
+    history_rows = list(
+        db.scalars(
+            select(CaseMessage)
+            .where(CaseMessage.case_id == case.id)
+            .order_by(CaseMessage.created_at.asc())
+        ).all()
+    )
+
+    if history_rows:
+        transcript_pairs = [(m.sender_role, m.content) for m in history_rows]
+        patient_messages = [m.content for m in history_rows if m.sender_role == "patient"]
+        turn_count = max(1, len(patient_messages))
+        combined_patient_text = "\n".join(patient_messages)
+    else:
+        transcript_pairs = [("patient", case.symptom_text)]
+        turn_count = 1
+        combined_patient_text = case.symptom_text
 
     active_chunk_total = int(
         db.scalar(
@@ -224,7 +300,7 @@ def _run_ai_assessment_for_case(
     contexts = []
     if active_chunk_total > 0:
         try:
-            query_embedding = llm.embed_texts([case.symptom_text])[0]
+            query_embedding = llm.embed_texts([combined_patient_text])[0]
             contexts = retrieve_similar_chunks(
                 db,
                 query_embedding,
@@ -238,12 +314,12 @@ def _run_ai_assessment_for_case(
                 detail=f"Embedding service error: {exc}",
             ) from exc
 
-    # Include patient demographics context when provided
-    enriched_question = case.symptom_text
-    if case.patient_context:
-        ctx_parts = [f"{k}: {v}" for k, v in case.patient_context.items() if v not in (None, "")]
-        if ctx_parts:
-            enriched_question = f"{case.symptom_text}\n\nข้อมูลประกอบผู้ป่วย: {', '.join(ctx_parts)}"
+    enriched_question = build_interview_transcript(
+        transcript_pairs,
+        patient_context=case.patient_context,
+        turn_count=turn_count,
+        force_finalize=force_finalize,
+    )
 
     try:
         raw_answer = llm.generate_answer(
@@ -253,7 +329,6 @@ def _run_ai_assessment_for_case(
             temperature=effective_temp,
         )
     except TypeError:
-        # Backward compatibility for simple mock LLM providers in tests with 2-arg signature
         raw_answer = llm.generate_answer(enriched_question, contexts)
     except Exception as exc:
         logger.exception("Failed to generate answer from chat model")
@@ -268,7 +343,33 @@ def _run_ai_assessment_for_case(
         (d.icd10_code, d.name_th, d.name_en)
         for d in db.scalars(select(DiseaseCatalog)).all()
     ]
-    parsed = parse_structured_assessment(raw_answer, case.symptom_text, catalog_rows)
+    parsed = parse_structured_assessment(
+        raw_answer,
+        combined_patient_text,
+        catalog_rows,
+        turn_count=turn_count,
+        force_finalize=force_finalize,
+    )
+
+    assistant_msg: CaseMessage | None = None
+    if record_assistant_message:
+        assistant_msg = CaseMessage(
+            case_id=case.id,
+            sender_role="assistant",
+            input_mode="text",
+            content=parsed.display_markdown,
+            is_followup_question=parsed.needs_followup,
+            followup_questions=parsed.followup_questions if parsed.needs_followup else None,
+            quick_replies=parsed.quick_replies if parsed.needs_followup else None,
+            confidence=parsed.confidence,
+        )
+        db.add(assistant_msg)
+
+    if parsed.needs_followup and not force_finalize:
+        case.status = "gathering_info"
+        db.commit()
+        db.expire_all()
+        return None, assistant_msg
 
     catalog_code_set = {code for code, _, _ in catalog_rows}
     db_icd10 = parsed.predicted_icd10 if parsed.predicted_icd10 in catalog_code_set else None
@@ -279,6 +380,7 @@ def _run_ai_assessment_for_case(
         model_name=active_rag.chat_model if active_rag else settings.chat_model,
         predicted_disease=parsed.predicted_disease,
         predicted_icd10=db_icd10,
+        confidence_score=parsed.confidence,
         differential_diagnoses=parsed.differential_diagnoses,
         raw_answer_markdown=parsed.display_markdown,
         red_flags_detected=parsed.red_flags_detected,
@@ -300,16 +402,19 @@ def _run_ai_assessment_for_case(
             )
         )
 
+    if case.status == "gathering_info":
+        case.status = "pending_review"
+
     db.commit()
-    db.refresh(pred)
-    return pred
+    db.expire_all()
+    return pred, assistant_msg
 
 
 def create_app() -> FastAPI:
     app = FastAPI(
         title="MedGemma 2 Clinical RAG & Benchmark API",
-        description="Multi-role Medical Symptom Triage, Admin RAG Tuning, Blinded Clinician Review, and Accuracy Evaluation API.",
-        version="2.0.0",
+        description="Multi-role Medical Symptom Triage, Adaptive Follow-up Interview, Admin RAG Tuning, Blinded Clinician Review, and Accuracy Evaluation API.",
+        version="2.1.0",
         lifespan=lifespan,
     )
 
@@ -647,7 +752,7 @@ def create_app() -> FastAPI:
         db.refresh(target)
         return RagConfigResponse.model_validate(target)
 
-    # --- Symptom Cases & Clinician Blinded Review ---
+    # --- Symptom Cases, Follow-up Interview & Clinician Blinded Review ---
     @app.post("/api/cases", response_model=SymptomCaseResponse, status_code=status.HTTP_201_CREATED, tags=["Cases"])
     def create_case(
         payload: CaseCreateRequest,
@@ -669,19 +774,97 @@ def create_app() -> FastAPI:
         db.add(case)
         db.flush()
 
-        _run_ai_assessment_for_case(db, llm, case, top_k_override=payload.top_k)
-
-        loaded = db.scalar(
-            select(SymptomCase)
-            .where(SymptomCase.id == case.id)
-            .options(
-                selectinload(SymptomCase.patient),
-                selectinload(SymptomCase.ai_predictions).selectinload(AIPrediction.rag_config),
-                selectinload(SymptomCase.ai_predictions).selectinload(AIPrediction.citations),
-                selectinload(SymptomCase.clinician_diagnoses).selectinload(ClinicianDiagnosis.clinician),
-                selectinload(SymptomCase.ground_truth).selectinload(CaseGroundTruth.adjudicator),
+        db.add(
+            CaseMessage(
+                case_id=case.id,
+                sender_role="patient",
+                input_mode=payload.input_mode,
+                content=symptom_text,
             )
         )
+        db.flush()
+
+        _process_interview_turn(
+            db,
+            llm,
+            case,
+            force_finalize=payload.force_finalize,
+            top_k_override=payload.top_k,
+        )
+
+        loaded = _load_case_with_relations(db, case.id)
+        assert loaded is not None
+        return _serialize_case_for_user(loaded, user)
+
+    @app.post(
+        "/api/cases/{case_id}/messages",
+        response_model=SymptomCaseResponse,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Cases"],
+    )
+    def reply_to_case_followup(
+        case_id: str,
+        payload: CaseMessageCreate,
+        db: Session = Depends(get_db),
+        llm: LLMProvider = Depends(get_llm_client),
+        user: User = Depends(get_current_user),
+    ) -> SymptomCaseResponse:
+        case = db.get(SymptomCase, case_id)
+        if case is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found.")
+        if user.role == "patient" and case.patient_id != user.id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this case.")
+        if case.status == "finalized":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This case has already been finalized.",
+            )
+
+        content = payload.content.strip()
+        if not content:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reply content is required.")
+
+        db.add(
+            CaseMessage(
+                case_id=case.id,
+                sender_role="patient",
+                input_mode=payload.input_mode,
+                content=content,
+            )
+        )
+        db.flush()
+
+        _process_interview_turn(
+            db,
+            llm,
+            case,
+            force_finalize=payload.force_finalize,
+        )
+
+        loaded = _load_case_with_relations(db, case.id)
+        assert loaded is not None
+        return _serialize_case_for_user(loaded, user)
+
+    @app.post(
+        "/api/cases/{case_id}/finalize-interview",
+        response_model=SymptomCaseResponse,
+        tags=["Cases"],
+    )
+    def finalize_case_interview(
+        case_id: str,
+        db: Session = Depends(get_db),
+        llm: LLMProvider = Depends(get_llm_client),
+        user: User = Depends(get_current_user),
+    ) -> SymptomCaseResponse:
+        case = db.get(SymptomCase, case_id)
+        if case is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found.")
+        if user.role == "patient" and case.patient_id != user.id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to this case.")
+
+        _process_interview_turn(db, llm, case, force_finalize=True)
+
+        loaded = _load_case_with_relations(db, case.id)
         assert loaded is not None
         return _serialize_case_for_user(loaded, user)
 
@@ -693,13 +876,7 @@ def create_app() -> FastAPI:
     ) -> list[SymptomCaseResponse]:
         stmt = (
             select(SymptomCase)
-            .options(
-                selectinload(SymptomCase.patient),
-                selectinload(SymptomCase.ai_predictions).selectinload(AIPrediction.rag_config),
-                selectinload(SymptomCase.ai_predictions).selectinload(AIPrediction.citations),
-                selectinload(SymptomCase.clinician_diagnoses).selectinload(ClinicianDiagnosis.clinician),
-                selectinload(SymptomCase.ground_truth).selectinload(CaseGroundTruth.adjudicator),
-            )
+            .options(*_case_load_options())
             .order_by(SymptomCase.created_at.desc())
         )
         if user.role == "patient":
@@ -716,17 +893,7 @@ def create_app() -> FastAPI:
         db: Session = Depends(get_db),
         user: User = Depends(get_current_user),
     ) -> SymptomCaseResponse:
-        case = db.scalar(
-            select(SymptomCase)
-            .where(SymptomCase.id == case_id)
-            .options(
-                selectinload(SymptomCase.patient),
-                selectinload(SymptomCase.ai_predictions).selectinload(AIPrediction.rag_config),
-                selectinload(SymptomCase.ai_predictions).selectinload(AIPrediction.citations),
-                selectinload(SymptomCase.clinician_diagnoses).selectinload(ClinicianDiagnosis.clinician),
-                selectinload(SymptomCase.ground_truth).selectinload(CaseGroundTruth.adjudicator),
-            )
-        )
+        case = _load_case_with_relations(db, case_id)
         if case is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found.")
         if user.role == "patient" and case.patient_id != user.id:
@@ -763,7 +930,6 @@ def create_app() -> FastAPI:
             and case.ground_truth is None
         )
 
-        # Validate optional ICD-10 code against catalog (keep None if not in catalog to prevent FK violation)
         icd_code = payload.icd10_code.strip().upper() if payload.icd10_code else None
         if icd_code and db.get(DiseaseCatalog, icd_code) is None:
             icd_code = None
@@ -787,23 +953,13 @@ def create_app() -> FastAPI:
         )
         db.add(diag)
 
-        if case.status == "pending_review":
+        if case.status in ("gathering_info", "pending_review"):
             case.status = "reviewed"
 
         db.commit()
         db.expire_all()
 
-        loaded = db.scalar(
-            select(SymptomCase)
-            .where(SymptomCase.id == case.id)
-            .options(
-                selectinload(SymptomCase.patient),
-                selectinload(SymptomCase.ai_predictions).selectinload(AIPrediction.rag_config),
-                selectinload(SymptomCase.ai_predictions).selectinload(AIPrediction.citations),
-                selectinload(SymptomCase.clinician_diagnoses).selectinload(ClinicianDiagnosis.clinician),
-                selectinload(SymptomCase.ground_truth).selectinload(CaseGroundTruth.adjudicator),
-            )
-        )
+        loaded = _load_case_with_relations(db, case.id)
         assert loaded is not None
         return _serialize_case_for_user(loaded, clinician)
 
@@ -892,7 +1048,14 @@ def create_app() -> FastAPI:
         if case is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found.")
 
-        pred = _run_ai_assessment_for_case(db, llm, case)
+        pred, _ = _process_interview_turn(
+            db,
+            llm,
+            case,
+            force_finalize=True,
+            record_assistant_message=False,
+        )
+        assert pred is not None
         loaded = db.scalar(
             select(AIPrediction)
             .where(AIPrediction.id == pred.id)
@@ -912,7 +1075,7 @@ def create_app() -> FastAPI:
     ) -> EvaluationSummaryResponse:
         return build_evaluation_summary(db)
 
-    # --- Backward-Compatible Chat Endpoint (also persists case when save_case=True) ---
+    # --- Backward-Compatible Chat Endpoint ---
     @app.post("/api/chat", response_model=ChatResponse, tags=["Chat"])
     def chat(
         payload: ChatRequest,
@@ -937,7 +1100,32 @@ def create_app() -> FastAPI:
             )
             db.add(case)
             db.flush()
-            pred = _run_ai_assessment_for_case(db, llm, case, top_k_override=payload.top_k)
+            db.add(
+                CaseMessage(
+                    case_id=case.id,
+                    sender_role="patient",
+                    input_mode=payload.input_mode,
+                    content=question,
+                )
+            )
+            db.flush()
+
+            pred, assistant_msg = _process_interview_turn(
+                db,
+                llm,
+                case,
+                force_finalize=False,
+                top_k_override=payload.top_k,
+            )
+            if pred is None and assistant_msg is not None:
+                return ChatResponse(
+                    answer=assistant_msg.content,
+                    citations=[],
+                    case_id=case.id,
+                    needs_followup=True,
+                    followup_questions=list(assistant_msg.followup_questions or []),
+                )
+            assert pred is not None
             loaded = db.scalar(
                 select(AIPrediction)
                 .where(AIPrediction.id == pred.id)
@@ -957,12 +1145,12 @@ def create_app() -> FastAPI:
                     for c in loaded.citations
                 ],
                 case_id=case.id,
+                needs_followup=False,
                 predicted_disease=loaded.predicted_disease,
                 predicted_icd10=loaded.predicted_icd10,
                 red_flags_detected=loaded.red_flags_detected,
             )
 
-        # Stateless quick chat without saving a case
         contexts = []
         active_chunks = int(
             db.scalar(
@@ -989,6 +1177,8 @@ def create_app() -> FastAPI:
                 )
                 for ctx in contexts
             ],
+            needs_followup=parsed.needs_followup,
+            followup_questions=parsed.followup_questions,
             predicted_disease=parsed.predicted_disease,
             predicted_icd10=parsed.predicted_icd10,
             red_flags_detected=parsed.red_flags_detected,
