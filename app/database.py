@@ -56,6 +56,14 @@ def init_db(target_engine: Engine | None = None, retries: int | None = None, ret
                 if db_engine.dialect.name == "postgresql":
                     conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
             Base.metadata.create_all(bind=db_engine)
+            if db_engine.dialect.name == "postgresql":
+                with db_engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE ai_predictions "
+                            "ADD COLUMN IF NOT EXISTS confidence_score DOUBLE PRECISION;"
+                        )
+                    )
             logger.info("Database initialized successfully (dialect=%s).", db_engine.dialect.name)
             return
         except Exception as exc:  # pragma: no cover - startup retry path
