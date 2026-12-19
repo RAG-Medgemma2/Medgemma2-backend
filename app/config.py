@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     embedding_dim: int = 1024
     db_init_retries: int = 5
     db_init_retry_delay: float = 2.0
+    jwt_secret_key: str = "medgemma2-dev-jwt-secret-change-in-production"
+    jwt_expire_minutes: int = 1440
+    auto_seed_demo: bool = True
 
     @property
     def normalized_database_url(self) -> str:

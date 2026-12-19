@@ -1,0 +1,10 @@
+Generic single-database Alembic configuration for Medgemma2-backend.
+
+Stack:
+- SQLAlchemy 2.x (synchronous engine)
+- PostgreSQL via psycopg v3 (`postgresql+psycopg://`)
+- pgvector (`vector(1024)`)
+
+Notes:
+- `DATABASE_URL` is loaded at runtime from environment variables or `.env` via `app.config.Settings` (not hardcoded in `alembic.ini`).
+- Ensure the `vector` extension is enabled (`CREATE EXTENSION IF NOT EXISTS vector;`) in your initial migration before creating tables that use `pgvector.sqlalchemy.Vector`.
