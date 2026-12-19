@@ -53,6 +53,7 @@ from app.schemas import (
     ClinicianDiagnosisResponse,
     DeleteDocumentResponse,
     DemoAccountInfo,
+    DemoLoginRequest,
     DifferentialItem,
     DiseaseItem,
     DocumentResponse,
@@ -448,6 +449,38 @@ def create_app() -> FastAPI:
         )
 
     # --- Auth & Users ---
+    def _get_or_ensure_demo_user(
+        db: Session, role: str = "patient", email: str | None = None
+    ) -> User:
+        target_spec = None
+        if email:
+            target_spec = next(
+                (u for u in DEMO_USERS if u["email"].lower() == email.strip().lower()),
+                None,
+            )
+        if target_spec is None:
+            target_spec = next((u for u in DEMO_USERS if u["role"] == role), DEMO_USERS[0])
+
+        user = db.scalar(select(User).where(User.email == target_spec["email"]))
+        if user is None:
+            seed_demo_data(db)
+            user = db.scalar(select(User).where(User.email == target_spec["email"]))
+        if user is None:
+            user = User(
+                email=target_spec["email"],
+                password_hash=hash_password(DEMO_PASSWORD),
+                full_name=target_spec["full_name"],
+                role=target_spec["role"],
+                specialty=target_spec["specialty"],
+                license_no=target_spec["license_no"],
+                consent_accepted=True,
+                is_active=True,
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+        return user
+
     @app.get("/api/auth/demo-accounts", response_model=list[DemoAccountInfo], tags=["Auth"])
     def list_demo_accounts() -> list[DemoAccountInfo]:
         return [
@@ -460,6 +493,12 @@ def create_app() -> FastAPI:
             )
             for u in DEMO_USERS
         ]
+
+    @app.post("/api/auth/demo-login", response_model=AuthResponse, tags=["Auth"])
+    def demo_login(payload: DemoLoginRequest, db: Session = Depends(get_db)) -> AuthResponse:
+        """One-click demo account sign-in (auto-seeds demo user if DB is fresh)."""
+        user = _get_or_ensure_demo_user(db, role=payload.role, email=payload.email)
+        return AuthResponse(access_token=create_access_token(user), user=UserPublic.model_validate(user))
 
     @app.post("/api/auth/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED, tags=["Auth"])
     def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> AuthResponse:
@@ -758,8 +797,9 @@ def create_app() -> FastAPI:
         payload: CaseCreateRequest,
         db: Session = Depends(get_db),
         llm: LLMProvider = Depends(get_llm_client),
-        user: User = Depends(get_current_user),
+        optional_user: User | None = Depends(get_optional_user),
     ) -> SymptomCaseResponse:
+        user = optional_user or _get_or_ensure_demo_user(db, role="patient")
         symptom_text = payload.symptom_text.strip()
         if not symptom_text:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Symptom text is required.")
@@ -807,8 +847,9 @@ def create_app() -> FastAPI:
         payload: CaseMessageCreate,
         db: Session = Depends(get_db),
         llm: LLMProvider = Depends(get_llm_client),
-        user: User = Depends(get_current_user),
+        optional_user: User | None = Depends(get_optional_user),
     ) -> SymptomCaseResponse:
+        user = optional_user or _get_or_ensure_demo_user(db, role="patient")
         case = db.get(SymptomCase, case_id)
         if case is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found.")
@@ -854,8 +895,9 @@ def create_app() -> FastAPI:
         case_id: str,
         db: Session = Depends(get_db),
         llm: LLMProvider = Depends(get_llm_client),
-        user: User = Depends(get_current_user),
+        optional_user: User | None = Depends(get_optional_user),
     ) -> SymptomCaseResponse:
+        user = optional_user or _get_or_ensure_demo_user(db, role="patient")
         case = db.get(SymptomCase, case_id)
         if case is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Case not found.")
