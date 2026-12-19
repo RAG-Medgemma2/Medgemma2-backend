@@ -41,6 +41,8 @@ class FakeLLMProvider:
     def generate_answer(self, question: str, contexts: list[ContextSnippet]) -> str:
         self.last_question = question
         self.last_contexts = contexts
+        if not contexts:
+            return f"Symptom assessment for: {question} — Possible causes include viral URI or influenza."
         top = contexts[0]
         return f"Based on the uploaded guidance: {top.content[:120]} [{top.filename}, chunk {top.chunk_index}]"
 
@@ -95,17 +97,21 @@ def test_health_endpoint(client_and_db):
     assert body["embedding_model"] == "bge-m3"
 
 
-def test_chat_when_no_documents_uploaded(client_and_db):
-    client, _, _ = client_and_db
-    resp_en = client.post("/api/chat", json={"question": "What is the dosage?", "top_k": 4})
-    assert resp_en.status_code == 200
-    assert resp_en.json()["citations"] == []
-    assert "upload" in resp_en.json()["answer"].lower()
-
-    resp_th = client.post("/api/chat", json={"question": "ขนาดยาที่แนะนำคือเท่าไร", "top_k": 4})
+def test_chat_symptom_analysis_when_no_documents_uploaded(client_and_db):
+    client, _, fake_llm = client_and_db
+    resp_th = client.post(
+        "/api/chat",
+        json={"question": "มีไข้สูง ไอแห้ง ปวดเมื่อยตามตัวมา 2 วัน เป็นอาการของอะไรครับ", "top_k": 4},
+    )
     assert resp_th.status_code == 200
     assert resp_th.json()["citations"] == []
-    assert "อัปโหลด" in resp_th.json()["answer"]
+    assert "Symptom assessment" in resp_th.json()["answer"]
+    assert fake_llm.last_contexts == []
+
+    resp_en = client.post("/api/chat", json={"question": "I have fever and dry cough for 2 days", "top_k": 4})
+    assert resp_en.status_code == 200
+    assert resp_en.json()["citations"] == []
+    assert fake_llm.last_question == "I have fever and dry cough for 2 days"
 
 
 def test_upload_list_chat_and_cascade_delete_flow(client_and_db):

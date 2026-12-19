@@ -11,7 +11,7 @@ from app.database import get_db, init_db
 from app.ingestion import chunk_text, extract_text, validate_filename
 from app.llm import LLMProvider, get_llm_client
 from app.models import Document, DocumentChunk
-from app.rag import no_documents_answer, retrieve_similar_chunks
+from app.rag import retrieve_similar_chunks
 from app.schemas import (
     ChatRequest,
     ChatResponse,
@@ -189,22 +189,19 @@ def create_app() -> FastAPI:
                 detail="Question must not be empty.",
             )
 
+        contexts = []
         chunk_total = db.scalar(select(func.count(DocumentChunk.id))) or 0
-        if chunk_total == 0:
-            return ChatResponse(answer=no_documents_answer(question), citations=[])
+        if chunk_total > 0:
+            try:
+                query_embedding = llm.embed_texts([question])[0]
+            except Exception as exc:
+                logger.exception("Failed to embed user question")
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Embedding service error: {exc}",
+                ) from exc
 
-        try:
-            query_embedding = llm.embed_texts([question])[0]
-        except Exception as exc:
-            logger.exception("Failed to embed user question")
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Embedding service error: {exc}",
-            ) from exc
-
-        contexts = retrieve_similar_chunks(db, query_embedding, top_k=payload.top_k)
-        if not contexts:
-            return ChatResponse(answer=no_documents_answer(question), citations=[])
+            contexts = retrieve_similar_chunks(db, query_embedding, top_k=payload.top_k)
 
         try:
             answer = llm.generate_answer(question, contexts)

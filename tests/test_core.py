@@ -3,7 +3,13 @@ from sqlalchemy.dialects import postgresql
 
 from app.config import Settings, normalize_database_url
 from app.ingestion import chunk_text, extract_text, validate_filename
-from app.llm import ContextSnippet, SYSTEM_PROMPT, build_rag_user_prompt
+from app.llm import (
+    ContextSnippet,
+    SYMPTOM_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    build_rag_user_prompt,
+    build_symptom_user_prompt,
+)
 from app.rag import build_similarity_query
 
 
@@ -125,3 +131,11 @@ def test_rag_prompt_contains_strict_citation_rules():
     )
     assert "[hypertension.pdf, chunk 2]" in user_prompt
     assert "Target blood pressure is < 130/80 mmHg." in user_prompt
+
+
+def test_symptom_prompt_contains_clinical_sections():
+    assert "Possible Conditions" in SYMPTOM_SYSTEM_PROMPT
+    assert "1669" in SYMPTOM_SYSTEM_PROMPT
+    prompt = build_symptom_user_prompt("มีไข้ ไอแห้ง เจ็บคอมา 2 วัน")
+    assert "มีไข้ ไอแห้ง เจ็บคอมา 2 วัน" in prompt
+
