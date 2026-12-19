@@ -418,3 +418,21 @@ def test_adaptive_followup_interview_until_confident(client_and_db):
     assert forced.json()["needs_followup"] is False
     assert forced.json()["latest_ai_prediction"] is not None
 
+
+def test_demo_login_and_seamless_demo_patient_question(client_and_db):
+    client, _, _ = client_and_db
+    # Even on a fresh unseeded DB, demo-login auto-seeds and signs in seamlessly
+    demo_res = client.post("/api/auth/demo-login", json={"role": "patient"})
+    assert demo_res.status_code == 200
+    assert demo_res.json()["user"]["role"] == "patient"
+    assert demo_res.json()["access_token"]
+
+    # Unauthenticated patient question also works seamlessly via demo patient account
+    guest_case = client.post(
+        "/api/cases",
+        json={"symptom_text": "มีไข้สูง ไอแห้ง เจ็บคอ ปวดเมื่อยตามตัวมา 2 วัน", "input_mode": "text"},
+    )
+    assert guest_case.status_code == 201
+    assert guest_case.json()["latest_ai_prediction"] is not None
+
+

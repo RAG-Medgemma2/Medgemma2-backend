@@ -59,6 +59,11 @@ class DemoAccountInfo(BaseModel):
     specialty: str | None = None
 
 
+class DemoLoginRequest(BaseModel):
+    role: RoleType = "patient"
+    email: str | None = None
+
+
 # --- Disease Catalog ---
 class DiseaseItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
