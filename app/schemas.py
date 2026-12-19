@@ -146,6 +146,8 @@ class ChatResponse(BaseModel):
     answer: str
     citations: list[Citation]
     case_id: str | None = None
+    needs_followup: bool = False
+    followup_questions: list[str] = []
     predicted_disease: str | None = None
     predicted_icd10: str | None = None
     red_flags_detected: bool = False
@@ -160,10 +162,32 @@ class DifferentialItem(BaseModel):
 
 
 class CaseCreateRequest(BaseModel):
-    symptom_text: str = Field(..., min_length=2, max_length=4000)
+    symptom_text: str = Field(..., min_length=1, max_length=4000)
     input_mode: InputModeType = "text"
     patient_context: dict[str, Any] | None = None
     top_k: int | None = Field(default=None, ge=1, le=20)
+    force_finalize: bool = False
+
+
+class CaseMessageCreate(BaseModel):
+    content: str = Field(..., min_length=1, max_length=4000)
+    input_mode: InputModeType = "text"
+    force_finalize: bool = False
+
+
+class CaseMessageResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    case_id: str
+    sender_role: str
+    input_mode: str
+    content: str
+    is_followup_question: bool = False
+    followup_questions: list[str] = []
+    quick_replies: list[str] = []
+    confidence: float | None = None
+    created_at: datetime
 
 
 class AIPredictionResponse(BaseModel):
@@ -174,6 +198,7 @@ class AIPredictionResponse(BaseModel):
     model_name: str
     predicted_disease: str | None = None
     predicted_icd10: str | None = None
+    confidence_score: float | None = None
     differential_diagnoses: list[DifferentialItem] = []
     raw_answer_markdown: str
     red_flags_detected: bool = False
@@ -240,7 +265,9 @@ class SymptomCaseResponse(BaseModel):
     symptom_text: str
     patient_context: dict[str, Any] | None = None
     status: str
+    needs_followup: bool = False
     blinded: bool = False
+    messages: list[CaseMessageResponse] = []
     latest_ai_prediction: AIPredictionResponse | None = None
     ai_predictions: list[AIPredictionResponse] = []
     clinician_diagnoses: list[ClinicianDiagnosisResponse] = []

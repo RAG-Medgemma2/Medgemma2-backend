@@ -19,6 +19,7 @@ from app.models import (
     AIPrediction,
     AIPredictionCitation,
     CaseGroundTruth,
+    CaseMessage,
     ClinicianDiagnosis,
     DiseaseCatalog,
     Document,
@@ -570,6 +571,27 @@ def seed_demo_data(db: Session) -> dict[str, int]:
         db.add(pred)
         db.flush()
 
+        db.add(
+            CaseMessage(
+                case_id=case.id,
+                sender_role="patient",
+                input_mode=pspec["input_mode"],
+                content=pspec["symptom_text"],
+                created_at=created_at,
+            )
+        )
+        db.add(
+            CaseMessage(
+                case_id=case.id,
+                sender_role="assistant",
+                input_mode="text",
+                content=pspec["ai_md"],
+                is_followup_question=False,
+                confidence=0.89,
+                created_at=created_at + timedelta(seconds=15),
+            )
+        )
+
         cdoc, cchunk, cscore = pspec["cite"]
         db.add(
             AIPredictionCitation(
@@ -583,6 +605,59 @@ def seed_demo_data(db: Session) -> dict[str, int]:
             )
         )
 
+    # 7. Seed 1 Active Follow-up Interview Case ('เจ็บคอ') so user can test replying immediately
+    followup_created = now - timedelta(minutes=25)
+    followup_case = SymptomCase(
+        patient_id=patient1.id,
+        input_mode="voice",
+        symptom_text="เจ็บคอมากครับ",
+        patient_context={"age": 28, "sex": "male"},
+        status="gathering_info",
+        created_at=followup_created,
+    )
+    db.add(followup_case)
+    db.flush()
+
+    followup_qs = [
+        "อาการเจ็บคอเป็นมากี่วันแล้วครับ?",
+        "มีไข้สูง หนาวสั่น หรือปวดเมื่อยตามตัวร่วมด้วยไหมครับ?",
+        "มีน้ำมูก ไอ หรือเจ็บมากเวลาลืนอาหาร/เห็นจุดหนองที่ทอนซิลไหมครับ?",
+    ]
+    followup_replies = [
+        "เป็นมา 2 วัน มีไข้สูง ปวดเมื่อยตามตัว และไอแห้งๆ ครับ",
+        "เป็นมา 3 วัน มีน้ำมูกใส จามบ่อย ไม่มีไข้ครับ",
+        "เป็นมา 2 วัน กลืนน้ำลายเจ็บมาก มีไข้ แต่ไม่มีไอหรือน้ำมูกครับ",
+    ]
+    db.add_all(
+        [
+            CaseMessage(
+                case_id=followup_case.id,
+                sender_role="patient",
+                input_mode="voice",
+                content="เจ็บคอมากครับ",
+                created_at=followup_created,
+            ),
+            CaseMessage(
+                case_id=followup_case.id,
+                sender_role="assistant",
+                input_mode="text",
+                content=(
+                    "รับทราบว่ามีอาการ **เจ็บคอมาก** ครับ แต่อาการเจ็บคอเพียงอย่างเดียวยังพบได้ในหลายภาวะ "
+                    "(เช่น ไข้หวัดทั่วไป ไข้หวัดใหญ่ หรือทอนซิลอักเสบ) เพื่อให้ MedGemma 2 ประเมินได้แม่นยำขึ้น "
+                    "ช่วยตอบคำถามเพิ่มเติม 3 ข้อนี้หน่อยนะครับ:\n\n"
+                    "1. อาการเจ็บคอเป็นมากี่วันแล้วครับ?\n"
+                    "2. มีไข้สูง หนาวสั่น หรือปวดเมื่อยตามตัวร่วมด้วยไหมครับ?\n"
+                    "3. มีน้ำมูก ไอ หรือเจ็บมากเวลาลืนอาหาร/เห็นจุดหนองที่ทอนซิลไหมครับ?"
+                ),
+                is_followup_question=True,
+                followup_questions=followup_qs,
+                quick_replies=followup_replies,
+                confidence=0.35,
+                created_at=followup_created + timedelta(seconds=5),
+            ),
+        ]
+    )
+
     db.commit()
     logger.info("Seeded Thai clinical benchmark demo data successfully.")
     return {
@@ -590,7 +665,7 @@ def seed_demo_data(db: Session) -> dict[str, int]:
         "diseases": len(DISEASE_CATALOG_SEED),
         "rag_configs": 2,
         "documents": len(MOCK_GUIDELINE_DOCS),
-        "cases": len(finalized_specs) + len(pending_specs),
+        "cases": len(finalized_specs) + len(pending_specs) + 1,
     }
 
 
