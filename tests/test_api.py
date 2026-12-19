@@ -48,17 +48,35 @@ class FakeLLMProvider:
         self.last_question = question
         self.last_contexts = contexts
         self.last_system_prompt = system_prompt_override
+
+        is_vague_turn1 = (
+            "patient_turn=1/" in question
+            and "force_finalize=false" in question
+            and "เจ็บคอ" in question
+            and "ไข้" not in question
+            and "วัน" not in question
+        )
+        if is_vague_turn1:
+            return (
+                "อาการเจ็บคอเพียงอย่างเดียวยังไม่เพียงพอครับ ช่วยตอบคำถามเพิ่มเติมหน่อยครับ:\n"
+                "1. เป็นมากี่วันแล้วครับ?\n2. มีไข้หรือไอร่วมด้วยไหมครับ?\n"
+                '<assessment_json>{"needs_followup":true,"confidence":0.35,'
+                '"followup_questions":["เป็นมากี่วันแล้วครับ?","มีไข้หรือไอร่วมด้วยไหมครับ?"],'
+                '"quick_replies":["เป็นมา 2 วัน มีไข้สูงและไอแห้ง","ไม่มีไข้ มีน้ำมูกใส"],'
+                '"predicted_disease":null,"predicted_icd10":null,"red_flags_detected":false,"differential_diagnoses":[]}</assessment_json>'
+            )
+
         if not contexts:
             return (
                 "Symptom assessment: Possible Influenza (J11.1).\n"
-                '<assessment_json>{"predicted_disease":"ไข้หวัดใหญ่","predicted_icd10":"J11.1",'
-                '"red_flags_detected":false,"differential_diagnoses":[{"disease":"ไข้หวัดใหญ่","icd10_code":"J11.1","confidence":0.85}]}</assessment_json>'
+                '<assessment_json>{"needs_followup":false,"confidence":0.86,"predicted_disease":"ไข้หวัดใหญ่","predicted_icd10":"J11.1",'
+                '"red_flags_detected":false,"differential_diagnoses":[{"disease":"ไข้หวัดใหญ่","icd10_code":"J11.1","confidence":0.86}]}</assessment_json>'
             )
         top = contexts[0]
         return (
             f"Based on the uploaded guidance: {top.content[:120]} [{top.filename}, chunk {top.chunk_index}]\n"
-            '<assessment_json>{"predicted_disease":"ไข้หวัดใหญ่","predicted_icd10":"J11.1",'
-            '"red_flags_detected":false,"differential_diagnoses":[{"disease":"ไข้หวัดใหญ่","icd10_code":"J11.1","confidence":0.88}]}</assessment_json>'
+            '<assessment_json>{"needs_followup":false,"confidence":0.89,"predicted_disease":"ไข้หวัดใหญ่","predicted_icd10":"J11.1",'
+            '"red_flags_detected":false,"differential_diagnoses":[{"disease":"ไข้หวัดใหญ่","icd10_code":"J11.1","confidence":0.89}]}</assessment_json>'
         )
 
 
@@ -208,7 +226,7 @@ def test_full_multi_role_blinded_review_rag_tuning_and_evaluation(client_and_db)
     with SessionLocal() as db:
         first_seed = seed_demo_data(db)
         second_seed = seed_demo_data(db)
-    assert first_seed["cases"] == 8
+    assert first_seed["cases"] == 9
     assert second_seed == {"skipped": 1}
 
     admin_headers = _login(client, "admin@medgemma.local")
@@ -321,7 +339,7 @@ def test_full_multi_role_blinded_review_rag_tuning_and_evaluation(client_and_db)
     eval_resp = client.get("/api/evaluation/summary", headers=admin_headers)
     assert eval_resp.status_code == 200
     summary = eval_resp.json()
-    assert summary["total_cases"] == 9
+    assert summary["total_cases"] == 10
     assert summary["finalized_cases"] == 7
     assert len(summary["group_metrics"]) == 3
     assert len(summary["rag_version_metrics"]) == 3
@@ -331,3 +349,72 @@ def test_full_multi_role_blinded_review_rag_tuning_and_evaluation(client_and_db)
     # Patient should NOT access evaluation summary (403)
     patient_eval = client.get("/api/evaluation/summary", headers=patient_headers)
     assert patient_eval.status_code == 403
+
+
+def test_adaptive_followup_interview_until_confident(client_and_db):
+    client, SessionLocal, _ = client_and_db
+    with SessionLocal() as db:
+        seed_demo_data(db)
+
+    patient_headers = _login(client, "patient@medgemma.local")
+    doctor_headers = _login(client, "doctor@medgemma.local")
+
+    # Turn 1: Patient sends brief/vague symptom -> AI asks follow-up questions instead of premature diagnosis
+    turn1 = client.post(
+        "/api/cases",
+        headers=patient_headers,
+        json={"symptom_text": "เจ็บคอ", "input_mode": "voice"},
+    )
+    assert turn1.status_code == 201
+    case1 = turn1.json()
+    assert case1["status"] == "gathering_info"
+    assert case1["needs_followup"] is True
+    assert case1["latest_ai_prediction"] is None
+    assert len(case1["messages"]) == 2
+    assert case1["messages"][1]["is_followup_question"] is True
+    assert len(case1["messages"][1]["followup_questions"]) == 2
+    assert len(case1["messages"][1]["quick_replies"]) == 2
+
+    # Turn 2: Patient replies with clarifying details -> AI reaches confidence & finalizes prediction
+    turn2 = client.post(
+        f"/api/cases/{case1['id']}/messages",
+        headers=patient_headers,
+        json={
+            "content": "เป็นมา 2 วันแล้วครับ มีไข้สูง 38.9 องศา ไอแห้ง ปวดเมื่อยตามตัวมาก",
+            "input_mode": "voice",
+        },
+    )
+    assert turn2.status_code == 201
+    case2 = turn2.json()
+    assert case2["status"] == "pending_review"
+    assert case2["needs_followup"] is False
+    assert case2["latest_ai_prediction"] is not None
+    assert case2["latest_ai_prediction"]["predicted_icd10"] == "J11.1"
+    assert case2["latest_ai_prediction"]["confidence_score"] >= 0.75
+    assert len(case2["messages"]) == 4
+
+    # Doctor in Blinded Mode sees patient Q&A history (turns 1-3) but NOT AI's final diagnosis message or prediction!
+    doc_view = client.get(f"/api/cases/{case1['id']}", headers=doctor_headers)
+    assert doc_view.status_code == 200
+    doc_case = doc_view.json()
+    assert doc_case["blinded"] is True
+    assert doc_case["latest_ai_prediction"] is None
+    assert len(doc_case["messages"]) == 3
+    assert all(m["sender_role"] == "patient" or m["is_followup_question"] for m in doc_case["messages"])
+
+    # Also verify /finalize-interview forces immediate assessment on a brief case
+    brief_case = client.post(
+        "/api/cases",
+        headers=patient_headers,
+        json={"symptom_text": "เจ็บคอ", "input_mode": "text"},
+    ).json()
+    assert brief_case["needs_followup"] is True
+
+    forced = client.post(
+        f"/api/cases/{brief_case['id']}/finalize-interview",
+        headers=patient_headers,
+    )
+    assert forced.status_code == 200
+    assert forced.json()["needs_followup"] is False
+    assert forced.json()["latest_ai_prediction"] is not None
+
